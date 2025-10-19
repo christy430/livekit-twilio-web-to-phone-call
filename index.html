@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Web to Phone Call - LiveKit</title>
+    <style>
+        body { font-family: Arial; max-width: 600px; margin: 50px auto; padding: 20px; }
+        .container { border: 1px solid #ddd; padding: 20px; border-radius: 8px; }
+        button { padding: 10px 15px; margin: 5px; background: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        button:disabled { background: #ccc; cursor: not-allowed; }
+        .status { margin: 10px 0; padding: 10px; border-radius: 4px; }
+        .connected { background: #d4edda; }
+        .error { background: #f8d7da; }
+        input { padding: 8px; margin: 5px; width: 200px; }
+        .debug { background: #e9ecef; padding: 10px; margin: 10px 0; border-radius: 4px; font-family: monospace; font-size: 12px; }
+        .audio-controls { margin: 10px 0; padding: 10px; background: #f8f9fa; border-radius: 4px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Web to Phone Call</h1>
+        
+        <div class="audio-controls">
+            <button id="testMicBtn">Test Microphone</button>
+            <button id="muteBtn" disabled>Mute</button>
+            <button id="unmuteBtn" disabled>Unmute</button>
+            <div id="micStatus">Microphone: Not tested</div>
+        </div>
+        
+        <div>
+            <input type="tel" id="phoneNumber" placeholder="+1234567890" value="+919747217543">
+            <button id="connectBtn">Connect to Room</button>
+            <button id="callBtn" disabled>Call Phone</button>
+            <button id="hangupBtn" disabled>Hang Up</button>
+        </div>
+        
+        <div id="status" class="status">Ready to connect</div>
+        <div id="debug" class="debug"></div>
+    </div>
+
+    <script src="./livekit-client.js"></script>
+    
+    <script>
+    let room = null;
+    let isConnected = false;
+    let remoteAudioElement = null;
+    let localAudioTrack = null;
+    let localStream = null;
+
+    function log(message) {
+        const debug = document.getElementById('debug');
+        debug.innerHTML = message + '<br>' + debug.innerHTML;
+        console.log(message);
+    }
+
+    document.getElementById('connectBtn').onclick = connectToRoom;
+    document.getElementById('callBtn').onclick = initiatePhoneCall;
+    document.getElementById('hangupBtn').onclick = hangUpCall;
+    document.getElementById('testMicBtn').onclick = testMicrophone;
+    document.getElementById('muteBtn').onclick = muteMicrophone;
+    document.getElementById('unmuteBtn').onclick = unmuteMicrophone;
+
+    // Test microphone first
+    async function testMicrophone() {
+        try {
+            log('🎤 Testing microphone...');
+            updateMicStatus('Testing microphone...');
+            
+            // Get user media with audio only
+            localStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true,
+                    channelCount: 1,
+                    sampleRate: 48000
+                },
+                video: false
+            });
+            
+            log('✅ Microphone access granted');
+            
+            // Test the audio track
+            const audioTracks = localStream.getAudioTracks();
+            if (audioTracks.length > 0) {
+                const track = audioTracks[0];
+                log('🎵 Audio track details:');
+                log('   - ID: ' + track.id);
+                log('   - Label: ' + track.label);
+                log('   - Enabled: ' + track.enabled);
+                log('   - Muted: ' + track.muted);
+                log('   - ReadyState: ' + track.readyState);
+                
+                updateMicStatus('Microphone: Working ✅');
+                document.getElementById('muteBtn').disabled = false;
+                document.getElementById('testMicBtn').disabled = true;
+                
+                // Create a temporary preview
+                createAudioPreview(localStream);
+                
+            } else {
+                throw new Error('No audio tracks found in stream');
+            }
+            
+        } catch (error) {
+            log('❌ Microphone test failed: ' + error.message);
+            updateMicStatus('Microphone: Failed ❌');
+            
+            if (error.name === 'NotAllowedError') {
+                log('💡 Please allow microphone permissions and try again');
+            } else if (error.name === 'NotFoundError') {
+                log('💡 No microphone found. Please check your audio device.');
+            }
+        }
+    }
+
+    function createAudioPreview(stream) {
+        // Remove existing preview if any
+        const existingPreview = document.getElementById('audioPreview');
+        if (existingPreview) existingPreview.remove();
+        
+        const audioPreview = document.createElement('audio');
+        audioPreview.id = 'audioPreview';
+        audioPreview.srcObject = stream;
+        audioPreview.controls = true;
+        audioPreview.style.width = '100%';
+        audioPreview.style.margin = '10px 0';
+        document.querySelector('.audio-controls').appendChild(audioPreview);
+        
+        log('🎧 Audio preview created - you should hear yourself');
+    }
+
+    function updateMicStatus(message) {
+        document.getElementById('micStatus').textContent = message;
+    }
+
+    function muteMicrophone() {
+        if (localAudioTrack) {
+            localAudioTrack.mute();
+            log('🔇 Microphone muted');
+            updateMicStatus('Microphone: Muted 🔇');
+            document.getElementById('muteBtn').disabled = true;
+            document.getElementById('unmuteBtn').disabled = false;
+        }
+    }
+
+    function unmuteMicrophone() {
+        if (localAudioTrack) {
+            localAudioTrack.unmute();
+            log('🎤 Microphone unmuted');
+            updateMicStatus('Microphone: Unmuted 🎤');
+            document.getElementById('muteBtn').disabled = false;
+            document.getElementById('unmuteBtn').disabled = true;
+        }
+    }
+
+    async function connectToRoom() {
+        try {
+            updateStatus('Connecting to room...');
+            log('Starting connection...');
+
+            const roomName = 'test-room';
+            const participantName = 'user-' + Math.random().toString(36).substr(2, 5);
+
+            // Get token AND server URL from server
+            const { token, serverUrl } = await getLiveKitToken(roomName, participantName);
+            log(`Token received for server: ${serverUrl}`);
+
+            // Create room
+            room = new LivekitClient.Room();
+            
+            // Set up event listeners
+            room.on('connected', () => {
+                log('✅ Connected to room!');
+                log('Room: ' + room.name);
+                log('Local participant: ' + room.localParticipant.identity);
+                log('Local participant SID: ' + room.localParticipant.sid);
+                isConnected = true;
+                updateStatus('Connected to room');
+                document.getElementById('callBtn').disabled = false;
+                document.getElementById('connectBtn').disabled = true;
+                
+                // Setup audio after connection is established
+                setupAudio();
+            });
+
+            room.on('disconnected', () => {
+                log('❌ Disconnected from room');
+                isConnected = false;
+                updateStatus('Disconnected');
+                document.getElementById('callBtn').disabled = true;
+                document.getElementById('connectBtn').disabled = false;
+                document.getElementById('hangupBtn').disabled = true;
+                cleanupAudio();
+            });
+
+            // Handle remote audio tracks
+            room.on('trackSubscribed', (track, publication, participant) => {
+                log('🎧 Track subscribed - Kind: ' + track.kind + ', From: ' + participant.identity);
+                log('📡 Track ID: ' + track.trackId);
+                
+                if (track.kind === 'audio') {
+                    log('🔊 REMOTE AUDIO TRACK SUBSCRIBED from: ' + participant.identity);
+                    handleRemoteAudioTrack(track);
+                }
+            });
+
+            room.on('trackUnsubscribed', (track, publication, participant) => {
+                if (track.kind === 'audio') {
+                    log('🔇 Audio track unsubscribed from: ' + participant.identity);
+                }
+            });
+
+            room.on('participantConnected', (participant) => {
+                log('👤 PARTICIPANT CONNECTED: ' + participant.identity);
+                log('🔍 Participant details:');
+                log('   - Audio tracks: ' + participant.audioTracks.size);
+                log('   - Identity: ' + participant.identity);
+                log('   - SID: ' + participant.sid);
+            });
+
+            room.on('trackPublished', (publication, participant) => {
+                log('📡 Track published - Kind: ' + publication.kind + ' by: ' + participant.identity);
+                if (publication.kind === 'audio' && participant.identity !== room.localParticipant.identity) {
+                    log('🎤 REMOTE AUDIO TRACK PUBLISHED by: ' + participant.identity);
+                    // Automatically subscribe to remote audio tracks
+                    publication.setSubscribed(true);
+                }
+            });
+
+            room.on('localTrackPublished', (publication) => {
+                log('🎤 LOCAL TRACK PUBLISHED: ' + publication.trackSid);
+                log('📡 Local track ID: ' + publication.trackSid);
+                log('📊 Track kind: ' + publication.kind);
+            });
+
+            room.on('participantDisconnected', (participant) => {
+                log('👤 Participant disconnected: ' + participant.identity);
+                if (participant.identity.includes('phone')) {
+                    log('📞 Phone participant disconnected');
+                    cleanupRemoteAudio();
+                }
+            });
+
+            // Connect with auto-subscribe enabled
+            const connectOptions = {
+                autoSubscribe: true,
+                publish: true
+            };
+
+            log(`Connecting to ${serverUrl}`);
+            await room.connect(serverUrl, token, connectOptions);
+            
+        } catch (error) {
+            log('❌ Connection failed: ' + error.message);
+            updateStatus('Connection failed: ' + error.message);
+        }
+    }
+
+    // FIXED Audio Setup Function
+    async function setupAudio() {
+        try {
+            log('🎤 Setting up local audio...');
+            
+            // Create audio track directly without reusing the stream
+            localAudioTrack = await LivekitClient.createLocalAudioTrack({
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true
+            });
+
+            log('📡 Publishing audio track to room...');
+            const publication = await room.localParticipant.publishTrack(localAudioTrack);
+            
+            log('✅ Local audio published successfully!');
+            log('📡 Local audio track ID: ' + localAudioTrack.trackId);
+            log('🎤 Local audio track SID: ' + publication.trackSid);
+            
+            // Enable mute/unmute controls
+            document.getElementById('muteBtn').disabled = false;
+            document.getElementById('unmuteBtn').disabled = true;
+            updateMicStatus('Microphone: Published to room ✅');
+            
+        } catch (error) {
+            log('❌ Audio setup failed: ' + error.message);
+            if (error.name === 'NotAllowedError') {
+                log('💡 Microphone permission denied. Please allow microphone access.');
+            } else if (error.name === 'NotFoundError') {
+                log('💡 No microphone found. Please check your audio device.');
+            }
+        }
+    }
+
+    function handleRemoteAudioTrack(track) {
+        try {
+            log('🎵 Setting up remote audio playback...');
+            log('📊 Remote track details:');
+            log('   - ID: ' + track.trackId);
+            log('   - Kind: ' + track.kind);
+            
+            // Create audio element for remote audio
+            if (!remoteAudioElement) {
+                remoteAudioElement = document.createElement('audio');
+                remoteAudioElement.autoplay = true;
+                remoteAudioElement.controls = false;
+                remoteAudioElement.style.display = 'none';
+                document.body.appendChild(remoteAudioElement);
+                log('✅ Created remote audio element');
+            }
+            
+            // Create a new media stream with the track
+            const mediaStream = new MediaStream([track.mediaStreamTrack]);
+            remoteAudioElement.srcObject = mediaStream;
+            
+            // Add event listeners for debugging
+            remoteAudioElement.oncanplay = () => {
+                log('✅ Remote audio can play now');
+            };
+            
+            remoteAudioElement.onplay = () => {
+                log('▶️ Remote audio started playing');
+            };
+
+            remoteAudioElement.onloadedmetadata = () => {
+                log('📊 Remote audio metadata loaded');
+            };
+            
+            // Play the audio
+            remoteAudioElement.play()
+                .then(() => {
+                    log('✅ Now playing audio from phone - You should hear the phone!');
+                    updateStatus('Connected to phone - Audio active');
+                })
+                .catch(error => {
+                    log('❌ Auto-play failed: ' + error.message);
+                    log('💡 Click the manual audio button if needed');
+                    createManualAudioButton();
+                });
+            
+        } catch (error) {
+            log('❌ Error handling remote audio track: ' + error.message);
+        }
+    }
+
+    function cleanupRemoteAudio() {
+        if (remoteAudioElement) {
+            remoteAudioElement.pause();
+            remoteAudioElement.srcObject = null;
+            log('🔇 Cleaned up remote audio');
+        }
+    }
+
+    function cleanupAudio() {
+        cleanupRemoteAudio();
+        if (localAudioTrack) {
+            localAudioTrack.stop();
+            localAudioTrack = null;
+        }
+        if (localStream) {
+            localStream.getTracks().forEach(track => track.stop());
+            localStream = null;
+        }
+    }
+
+    function createManualAudioButton() {
+        // Remove existing button if any
+        const existingButton = document.getElementById('manualAudioBtn');
+        if (existingButton) existingButton.remove();
+        
+        const manualButton = document.createElement('button');
+        manualButton.id = 'manualAudioBtn';
+        manualButton.textContent = 'Click to Start Audio';
+        manualButton.style.margin = '10px';
+        manualButton.onclick = () => {
+            if (remoteAudioElement) {
+                remoteAudioElement.play()
+                    .then(() => {
+                        log('✅ Manual audio playback started');
+                        manualButton.remove();
+                    })
+                    .catch(e => {
+                        log('❌ Manual audio play failed: ' + e.message);
+                    });
+            } else {
+                log('❌ No remote audio element to play');
+            }
+        };
+        document.querySelector('.container').appendChild(manualButton);
+    }
+
+    async function getLiveKitToken(roomName, participantName) {
+        const response = await fetch('/generate-token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ roomName, participantName })
+        });
+        
+        const data = await response.json();
+        return data;
+    }
+
+    async function initiatePhoneCall() {
+        if (!isConnected) {
+            log('❌ Not connected to room');
+            return;
+        }
+
+        const phoneNumber = document.getElementById('phoneNumber').value;
+        
+        try {
+            updateStatus('Calling ' + phoneNumber + '...');
+            log('Initiating call to: ' + phoneNumber);
+            log('Phone should join room: ' + room.name);
+
+            const response = await fetch('/call-phone', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    phoneNumber: phoneNumber,
+                    roomName: room.name
+                })
+            });
+
+            const result = await response.json();
+
+            if (result.success) {
+                log('✅ Call initiated: ' + result.callId);
+                updateStatus('Calling ' + phoneNumber + '...');
+                document.getElementById('hangupBtn').disabled = false;
+                document.getElementById('callBtn').disabled = true;
+                
+                log('📞 Waiting for phone to join room and publish audio...');
+                log('💡 When phone answers, look for "PARTICIPANT CONNECTED: phone-" in logs');
+                
+            } else {
+                throw new Error(result.error);
+            }
+
+        } catch (error) {
+            log('❌ Call failed: ' + error.message);
+            updateStatus('Call failed: ' + error.message);
+        }
+    }
+
+    async function hangUpCall() {
+        try {
+            updateStatus('Hanging up...');
+            await fetch('/hang-up', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ roomName: room.name })
+            });
+            
+            log('✅ Call ended');
+            updateStatus('Call ended');
+            document.getElementById('hangupBtn').disabled = true;
+            document.getElementById('callBtn').disabled = false;
+            
+            cleanupRemoteAudio();
+            
+        } catch (error) {
+            log('❌ Hangup failed: ' + error.message);
+        }
+    }
+
+    function updateStatus(message) {
+        document.getElementById('status').textContent = message;
+    }
+
+    // Check if LiveKit is loaded
+    if (typeof LivekitClient !== 'undefined') {
+        log('✅ LiveKit loaded successfully');
+        updateStatus('Ready to connect - Test microphone first');
+    } else {
+        log('❌ LiveKit not loaded');
+        updateStatus('LiveKit failed to load');
+    }
+</script>
+</body>
+</html>
